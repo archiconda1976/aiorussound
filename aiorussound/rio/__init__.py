@@ -10,6 +10,7 @@ from .models import (
     Source,
     Zone,
 )
+from .favorites import FavoriteScope, RussoundFavorite
 
 __all__ = [
     "Controller",
@@ -21,4 +22,6 @@ __all__ = [
     "RussoundRIOClient",
     "Source",
     "Zone",
+    "FavoriteScope",
+    "RussoundFavorite",
 ]

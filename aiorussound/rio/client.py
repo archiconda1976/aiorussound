@@ -33,6 +33,10 @@ from aiorussound.exceptions import (
     UnsupportedFeatureError,
     RussoundError,
 )
+from aiorussound.rio.favorites import (
+    discover_system_favorites,
+    discover_zone_favorites,
+)
 from aiorussound.rio.models import (
     RussoundMessage,
     CallbackType,
@@ -41,6 +45,7 @@ from aiorussound.rio.models import (
     Zone,
     MessageType,
     PartyMode,
+    RussoundFavorite,
 )
 from aiorussound.rio.mm import (
     MediaManagementMenuPage,
@@ -367,6 +372,22 @@ class RussoundRIOClient:
         if self._media_management_session is session:
             self._media_management_session = None
 
+    async def get_system_favorites(
+        self, *, include_player_data: bool = False
+    ) -> tuple[RussoundFavorite, ...]:
+        """Return valid system favorites available from the RIO controller."""
+        return await discover_system_favorites(
+            self, include_player_data=include_player_data
+        )
+
+    async def get_zone_favorites(
+        self, zone_device_str: str, *, include_player_data: bool = False
+    ) -> tuple[RussoundFavorite, ...]:
+        """Return valid favorites stored for a controller-routed zone."""
+        return await discover_zone_favorites(
+            self, zone_device_str, include_player_data=include_player_data
+        )
+
     async def consumer_handler(self, handler: RussoundConnectionHandler):
         """Callback consumer handler."""
         try:
@@ -599,6 +620,14 @@ class ZoneControlSurface(Zone):
             page_size=page_size,
             source_id=self.current_source,
             source_type=source.type,
+        )
+
+    async def get_favorites(
+        self, *, include_player_data: bool = False
+    ) -> tuple[RussoundFavorite, ...]:
+        """Return valid favorites stored for this zone."""
+        return await self.client.get_zone_favorites(
+            self.device_str, include_player_data=include_player_data
         )
 
     def fetch_current_source(self) -> Source:
