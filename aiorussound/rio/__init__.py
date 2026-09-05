@@ -1,6 +1,8 @@
+from .client import Controller, RussoundRIOClient
 from .mm import (
     MediaManagementMenuItem,
     MediaManagementMenuPage,
+    MediaManagementSelectOption,
     MediaManagementSession,
 )
 from .models import (
@@ -8,15 +10,15 @@ from .models import (
     Source,
     Zone,
 )
-from .client import Controller, RussoundRIOClient
 
 __all__ = [
-    "RussoundRIOClient",
     "Controller",
-    "Zone",
-    "Source",
-    "RussoundMessage",
     "MediaManagementMenuItem",
     "MediaManagementMenuPage",
+    "MediaManagementSelectOption",
     "MediaManagementSession",
+    "RussoundMessage",
+    "RussoundRIOClient",
+    "Source",
+    "Zone",
 ]
