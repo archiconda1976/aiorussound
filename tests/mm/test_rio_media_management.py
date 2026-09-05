@@ -180,9 +180,9 @@ async def test_navigates_controller_menu_pages() -> None:
 
     assert client.commands == [
         "EVENT C[1].Z[2]!MMVerbosity 2",
-        'EVENT C[1].Z[2]!MMIndex "ABSOLUTE"',
+        "EVENT C[1].Z[2]!MMIndex ABSOLUTE",
         "EVENT C[1].Z[2]!MMMaxItems 100",
-        'EVENT C[1].Z[2]!MMFormat "JSON"',
+        "EVENT C[1].Z[2]!MMFormat JSON",
         "EVENT C[1].Z[2]!MMInit",
         "EVENT C[1].Z[2]!MMStartItem 20",
         "EVENT C[1].Z[2]!MMNextItems",
