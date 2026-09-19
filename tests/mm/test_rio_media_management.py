@@ -17,7 +17,6 @@ from aiorussound.const import SOURCE_EDITION_PORT
 from aiorussound.exceptions import (
     CommandError,
     MediaManagementInitializationTimeoutError,
-    RussoundError,
 )
 from aiorussound.rio.mm import session as media_management
 from aiorussound.rio.client import RussoundRIOClient
@@ -78,6 +77,7 @@ class FakeMediaManagementClient:
         self.page_commands = page_commands or {"MMInit"}
         self.connected = False
         self.session: MediaManagementSession | None = None
+        self._media_management_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         self.connected = True
@@ -94,11 +94,10 @@ class FakeMediaManagementClient:
                 self.session._handle_page(MediaManagementMenuPage.from_json(MENU_PAGE))
         return ""
 
-    def _register_media_management_session(
+    async def _acquire_media_management_session(
         self, session: MediaManagementSession
     ) -> None:
-        if self.session is not None:
-            raise RussoundError("A Media Management session is already active")
+        await self._media_management_lock.acquire()
         self.session = session
 
     def _unregister_media_management_session(
@@ -106,6 +105,7 @@ class FakeMediaManagementClient:
     ) -> None:
         if self.session is session:
             self.session = None
+            self._media_management_lock.release()
 
 
 class FakeReaderConnection(RussoundConnectionHandler):
@@ -378,17 +378,23 @@ async def test_source_edition_reports_timeout_after_retry(
 
 
 @pytest.mark.asyncio
-async def test_rejects_a_second_shared_media_management_session() -> None:
-    """The protocol permits only one active session on a RIO connection."""
+async def test_serializes_shared_media_management_sessions() -> None:
+    """A second session waits for the connection's active MM session to close."""
     client = FakeMediaManagementClient()
     first = MediaManagementSession(client, "C[1].Z[1]")
     second = MediaManagementSession(client, "C[1].Z[2]")
     await first.connect()
+    second_connect = asyncio.create_task(second.connect())
+    await asyncio.sleep(0)
 
-    with pytest.raises(RussoundError, match="already active"):
-        await second.connect()
+    assert second_connect.done() is False
 
     await first.close()
+    await second_connect
+
+    assert second.is_connected is True
+
+    await second.close()
 
 
 @pytest.mark.parametrize("page_size", [0, 256])
