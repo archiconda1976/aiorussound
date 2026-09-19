@@ -37,10 +37,10 @@ class MediaManagementClient(Protocol):
     async def request(self, cmd: str) -> str:
         """Send a RIO command and wait for its response."""
 
-    def _register_media_management_session(
+    async def _acquire_media_management_session(
         self, session: MediaManagementSession
     ) -> None:
-        """Register an active Media Management session."""
+        """Wait for exclusive access to the shared Media Management session."""
 
     def _unregister_media_management_session(
         self, session: MediaManagementSession
@@ -201,7 +201,7 @@ class MediaManagementSession(_MediaManagementNavigation):
         if self.is_connected:
             return
         await self._client.connect()
-        self._client._register_media_management_session(self)
+        await self._client._acquire_media_management_session(self)
         self._is_connected = True
 
     async def initialize(self) -> MediaManagementMenuPage:

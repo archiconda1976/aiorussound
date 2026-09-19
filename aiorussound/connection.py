@@ -66,6 +66,7 @@ class RussoundTcpConnectionHandler(RussoundConnectionHandler):
         """Create a streamer Source Edition connection for Media Management."""
         return RussoundTcpConnectionHandler(self.host, SOURCE_EDITION_PORT)
 
+
 class RussoundSerialConnectionHandler(RussoundConnectionHandler):
     def __init__(self, port: str, baudrate: int = DEFAULT_BAUDRATE) -> None:
         """Initialize the Russound object using the event loop, port and baudrate provided."""

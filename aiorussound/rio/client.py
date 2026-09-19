@@ -81,6 +81,7 @@ class RussoundRIOClient:
         self.state = {}
         self._futures: Queue = Queue()
         self._media_management_session: MediaManagementSession | None = None
+        self._media_management_lock = asyncio.Lock()
         self._attempt_reconnection = False
         self._do_state_update = False
 
@@ -352,12 +353,11 @@ class RussoundRIOClient:
             )
         return MediaManagementSession(self, zone_device_str, page_size=page_size)
 
-    def _register_media_management_session(
+    async def _acquire_media_management_session(
         self, session: MediaManagementSession
     ) -> None:
-        """Register the active Media Management session for this connection."""
-        if self._media_management_session is not None:
-            raise RussoundError("A Media Management session is already active")
+        """Wait for exclusive access to the connection's MM session state."""
+        await self._media_management_lock.acquire()
         self._media_management_session = session
 
     def _unregister_media_management_session(
@@ -366,6 +366,7 @@ class RussoundRIOClient:
         """Clear the active Media Management session."""
         if self._media_management_session is session:
             self._media_management_session = None
+            self._media_management_lock.release()
 
     async def consumer_handler(self, handler: RussoundConnectionHandler):
         """Callback consumer handler."""
