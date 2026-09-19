@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from abc import ABC, abstractmethod
 from asyncio import Future, Task
 from collections.abc import Callable
 from typing import Literal, Protocol, Self
@@ -47,87 +48,16 @@ class MediaManagementClient(Protocol):
         """Unregister an active Media Management session."""
 
 
-class MediaManagementSession:
-    """A controller-routed Media Management session on a RIO connection.
+class _MediaManagementNavigation(ABC):
+    """Navigation shared by controller and Source Edition sessions."""
 
-    The RIO protocol permits one Media Management session per connection. A
-    session therefore shares the client's established TCP or serial connection
-    and receives JSON page notifications through the client's consumer.
-    """
-
-    def __init__(
-        self,
-        client: MediaManagementClient,
-        zone_device_str: str,
-        *,
-        page_size: int = DEFAULT_MEDIA_MANAGEMENT_PAGE_SIZE,
-        keep_alive_interval: float = DEFAULT_MEDIA_MANAGEMENT_KEEP_ALIVE_INTERVAL,
-    ) -> None:
-        """Initialize the session."""
-        if not _CONTROLLER_ZONE_RE.match(zone_device_str):
-            raise ValueError(
-                "Media Management sessions must target a controller zone, such as C[1].Z[1]"
-            )
-        if not 1 <= page_size <= 255:
-            raise ValueError("Media Management page size must be between 1 and 255")
-        if keep_alive_interval <= 0:
-            raise ValueError("Media Management keep-alive interval must be positive")
-
-        self._client = client
-        self._zone_device_str = zone_device_str
-        self._page_size = page_size
-        self._keep_alive_interval = keep_alive_interval
-        self._command_lock = asyncio.Lock()
-        self._keep_alive_task: Task[None] | None = None
-        self._page_future: Future[MediaManagementMenuPage] | None = None
-        self._current_page: MediaManagementMenuPage | None = None
-        self._is_connected = False
-
-    async def __aenter__(self) -> Self:
-        """Connect the client and register the Media Management session."""
-        await self.connect()
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        """Close the Media Management session."""
-        await self.close()
-
-    @property
-    def is_connected(self) -> bool:
-        """Return whether this session is registered with its client."""
-        return self._is_connected
+    _current_page: MediaManagementMenuPage | None
+    _command_lock: asyncio.Lock
 
     @property
     def current_page(self) -> MediaManagementMenuPage | None:
         """Return the most recently received Media Management menu page."""
         return self._current_page
-
-    async def connect(self) -> None:
-        """Connect the RIO client and register this session."""
-        if self.is_connected:
-            return
-        await self._client.connect()
-        self._client._register_media_management_session(self)
-        self._is_connected = True
-
-    async def initialize(self) -> MediaManagementMenuPage:
-        """Configure a JSON session and return the top-level Media Management page."""
-        await self.connect()
-        async with self._command_lock:
-            await self._send_event_locked("MMVerbosity", "2")
-            await self._send_event_locked("MMIndex", "ABSOLUTE")
-            await self._send_event_locked("MMMaxItems", str(self._page_size))
-            await self._send_event_locked("MMFormat", "JSON")
-            page = await self._send_event_locked("MMInit", expect_page=True)
-
-        if page is None:
-            raise RussoundError(
-                "Media Management initialization did not return a menu page"
-            )
-
-        if self._keep_alive_task is None or self._keep_alive_task.done():
-            self._keep_alive_task = asyncio.create_task(self._keep_alive())
-        return page
 
     async def start_item(self, item_id: int) -> None:
         """Set the absolute menu position for later item pagination.
@@ -191,6 +121,108 @@ class MediaManagementSession:
         """Return the context menu for the current now-playing item."""
         return await self._request_menu_page("MMContextMenu")
 
+    async def _send_event(
+        self, event_name: str, *args: str, expect_page: bool = False
+    ) -> MediaManagementMenuPage | None:
+        """Serialize an MM EVENT and wait for its response."""
+        async with self._command_lock:
+            return await self._send_event_locked(
+                event_name, *args, expect_page=expect_page
+            )
+
+    async def _request_menu_page(
+        self, event_name: str, *args: str
+    ) -> MediaManagementMenuPage:
+        """Send a navigation event that must produce a menu page."""
+        page = await self._send_event(event_name, *args, expect_page=True)
+        if page is None:
+            raise RussoundError(f"{event_name} did not return a menu page")
+        return page
+
+    @abstractmethod
+    async def _send_event_locked(
+        self, event_name: str, *args: str, expect_page: bool = False
+    ) -> MediaManagementMenuPage | None:
+        """Send an event through the session transport with its lock held."""
+
+
+class MediaManagementSession(_MediaManagementNavigation):
+    """A controller-routed Media Management session on a RIO connection.
+
+    The RIO protocol permits one Media Management session per connection. A
+    session therefore shares the client's established TCP or serial connection
+    and receives JSON page notifications through the client's consumer.
+    """
+
+    def __init__(
+        self,
+        client: MediaManagementClient,
+        zone_device_str: str,
+        *,
+        page_size: int = DEFAULT_MEDIA_MANAGEMENT_PAGE_SIZE,
+        keep_alive_interval: float = DEFAULT_MEDIA_MANAGEMENT_KEEP_ALIVE_INTERVAL,
+    ) -> None:
+        """Initialize the session."""
+        if not _CONTROLLER_ZONE_RE.match(zone_device_str):
+            raise ValueError(
+                "Media Management sessions must target a controller zone, such as C[1].Z[1]"
+            )
+        if not 1 <= page_size <= 255:
+            raise ValueError("Media Management page size must be between 1 and 255")
+        if keep_alive_interval <= 0:
+            raise ValueError("Media Management keep-alive interval must be positive")
+
+        self._client = client
+        self._zone_device_str = zone_device_str
+        self._page_size = page_size
+        self._keep_alive_interval = keep_alive_interval
+        self._command_lock = asyncio.Lock()
+        self._keep_alive_task: Task[None] | None = None
+        self._page_future: Future[MediaManagementMenuPage] | None = None
+        self._current_page: MediaManagementMenuPage | None = None
+        self._is_connected = False
+
+    async def __aenter__(self) -> Self:
+        """Connect the client and register the Media Management session."""
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        """Close the Media Management session."""
+        await self.close()
+
+    @property
+    def is_connected(self) -> bool:
+        """Return whether this session is registered with its client."""
+        return self._is_connected
+
+    async def connect(self) -> None:
+        """Connect the RIO client and register this session."""
+        if self.is_connected:
+            return
+        await self._client.connect()
+        self._client._register_media_management_session(self)
+        self._is_connected = True
+
+    async def initialize(self) -> MediaManagementMenuPage:
+        """Configure a JSON session and return the top-level Media Management page."""
+        await self.connect()
+        async with self._command_lock:
+            await self._send_event_locked("MMVerbosity", "2")
+            await self._send_event_locked("MMIndex", "ABSOLUTE")
+            await self._send_event_locked("MMMaxItems", str(self._page_size))
+            await self._send_event_locked("MMFormat", "JSON")
+            page = await self._send_event_locked("MMInit", expect_page=True)
+
+        if page is None:
+            raise RussoundError(
+                "Media Management initialization did not return a menu page"
+            )
+
+        if self._keep_alive_task is None or self._keep_alive_task.done():
+            self._keep_alive_task = asyncio.create_task(self._keep_alive())
+        return page
+
     async def close(self) -> None:
         """Close the Media Management session without closing the client connection."""
         if self.is_connected:
@@ -211,24 +243,6 @@ class MediaManagementSession:
         if self.is_connected:
             self._client._unregister_media_management_session(self)
             self._is_connected = False
-
-    async def _send_event(
-        self, event_name: str, *args: str, expect_page: bool = False
-    ) -> MediaManagementMenuPage | None:
-        """Serialize an MM EVENT and wait for its response."""
-        async with self._command_lock:
-            return await self._send_event_locked(
-                event_name, *args, expect_page=expect_page
-            )
-
-    async def _request_menu_page(
-        self, event_name: str, *args: str
-    ) -> MediaManagementMenuPage:
-        """Send a navigation event that must produce a menu page."""
-        page = await self._send_event(event_name, *args, expect_page=True)
-        if page is None:
-            raise RussoundError(f"{event_name} did not return a menu page")
-        return page
 
     async def _send_event_locked(
         self, event_name: str, *args: str, expect_page: bool = False
@@ -293,7 +307,7 @@ def _menu_item_index(item_id: int) -> str:
     return str(item_id)
 
 
-class SourceEditionMediaManagementSession:
+class SourceEditionMediaManagementSession(_MediaManagementNavigation):
     """A short-lived TCP session addressed to one Source Edition streamer."""
 
     def __init__(
@@ -310,6 +324,7 @@ class SourceEditionMediaManagementSession:
             raise ValueError("Media Management page size must be between 1 and 255")
         self._connection_factory = connection_factory
         self._source_device_str = f"S[{source_id}]"
+        self._current_page: MediaManagementMenuPage | None = None
         self._page_size = page_size
         self._connection: RussoundConnectionHandler | None = None
         self._consumer_task: Task[None] | None = None
@@ -364,10 +379,14 @@ class SourceEditionMediaManagementSession:
 
     async def close(self) -> None:
         """End the source session and release its dedicated socket."""
-        if self._connection is not None:
+        if (
+            self._connection is not None
+            and self._consumer_task is not None
+            and not self._consumer_task.done()
+        ):
             try:
                 await self._send_event("MMClose")
-            except (CommandError, RussoundError, TimeoutError):
+            except (CommandError, RussoundError, TimeoutError, OSError):
                 _LOGGER.debug("Unable to close Media Management session cleanly")
         if self._keep_alive_task is not None and not self._keep_alive_task.done():
             self._keep_alive_task.cancel()
@@ -385,10 +404,6 @@ class SourceEditionMediaManagementSession:
         if self._connection.reader is None:
             raise RussoundError("Media Management connection did not provide a reader")
         self._consumer_task = asyncio.create_task(self._consume())
-
-    async def _send_event(self, event_name: str, *args: str) -> None:
-        async with self._command_lock:
-            await self._send_event_locked(event_name, *args)
 
     async def _send_event_locked(
         self, event_name: str, *args: str, expect_page: bool = False
@@ -440,15 +455,17 @@ class SourceEditionMediaManagementSession:
                         self._response_future.set_exception(error)
                     elif self._page_future is not None and not self._page_future.done():
                         self._page_future.set_exception(error)
-                elif (
-                    message.media_management_page is not None
-                    and self._page_future is not None
-                    and not self._page_future.done()
-                ):
-                    self._page_future.set_result(message.media_management_page)
+                if message.media_management_page is not None:
+                    self._current_page = message.media_management_page
+                    if self._page_future is not None and not self._page_future.done():
+                        self._page_future.set_result(message.media_management_page)
         finally:
             if self._response_future is not None and not self._response_future.done():
                 self._response_future.set_exception(
+                    RussoundError("Media Management connection closed")
+                )
+            elif self._page_future is not None and not self._page_future.done():
+                self._page_future.set_exception(
                     RussoundError("Media Management connection closed")
                 )
 
