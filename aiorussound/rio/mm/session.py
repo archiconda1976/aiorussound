@@ -208,7 +208,18 @@ class MediaManagementSession(_MediaManagementNavigation):
         """Configure a JSON session and return the top-level Media Management page."""
         await self.connect()
         async with self._command_lock:
-            await self._send_event_locked("MMVerbosity", "2")
+            try:
+                await self._send_event_locked("MMVerbosity", "2")
+            except CommandError as error:
+                if "Rio Session not initialized to controller/zone/source" not in str(
+                    error
+                ):
+                    raise
+                # After MMClose, some controllers require MMInit before accepting
+                # configuration again. Consume that menu before requesting a fresh
+                # page with this session's settings on the same shared connection.
+                await self._send_event_locked("MMInit", expect_page=True)
+                await self._send_event_locked("MMVerbosity", "2")
             await self._send_event_locked("MMIndex", "ABSOLUTE")
             await self._send_event_locked("MMMaxItems", str(self._page_size))
             await self._send_event_locked("MMFormat", "JSON")

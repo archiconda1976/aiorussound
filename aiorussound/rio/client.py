@@ -382,7 +382,9 @@ class RussoundRIOClient:
                     elif msg.type == "E" and not self._futures.empty():
                         future: Future = await self._futures.get()
                         if not future.done():
-                            future.set_exception(CommandError)
+                            future.set_exception(
+                                CommandError(msg.value or "RIO command failed")
+                            )
                     elif msg.type == "E" and self._media_management_session is not None:
                         self._media_management_session._handle_error(
                             CommandError(msg.value or "Media Management command failed")
