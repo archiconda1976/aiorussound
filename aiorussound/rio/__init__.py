@@ -1,4 +1,12 @@
 from .client import Controller, RussoundRIOClient
+from .alarm import (
+    AlarmSchedule,
+    AlarmSnapshot,
+    AlarmState,
+    AlarmTracker,
+    AlarmTransition,
+    parse_alarm_status,
+)
 from .mm import (
     MediaManagementMenuItem,
     MediaManagementMenuPage,
@@ -13,6 +21,11 @@ from .models import (
 from .favorites import FavoriteScope, RussoundFavorite
 
 __all__ = [
+    "AlarmSchedule",
+    "AlarmSnapshot",
+    "AlarmState",
+    "AlarmTracker",
+    "AlarmTransition",
     "Controller",
     "MediaManagementMenuItem",
     "MediaManagementMenuPage",
@@ -24,4 +37,5 @@ __all__ = [
     "Zone",
     "FavoriteScope",
     "RussoundFavorite",
+    "parse_alarm_status",
 ]
