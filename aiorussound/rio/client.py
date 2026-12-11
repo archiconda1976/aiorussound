@@ -6,7 +6,7 @@ import asyncio
 import logging
 from asyncio import Future, Task, AbstractEventLoop, Queue
 from dataclasses import field, dataclass
-from typing import Any, Coroutine, Optional
+from typing import Any, Callable, Coroutine, Optional
 
 from mashumaro import field_options
 
@@ -30,6 +30,14 @@ from aiorussound.exceptions import (
     UnsupportedFeatureError,
     RussoundError,
 )
+from aiorussound.rio.alarm import (
+    AlarmSnapshot,
+    AlarmTracker,
+    AlarmTransition,
+    read_zone_alarms,
+    require_zone_alarm_support,
+)
+from aiorussound.rio.alarm_control import act_on_ringing_alarm, update_existing_alarm
 from aiorussound.rio.models import (
     RussoundMessage,
     CallbackType,
@@ -62,6 +70,11 @@ class RussoundRIOClient:
         self.connection_handler = connection_handler
         self._loop: AbstractEventLoop = asyncio.get_running_loop()
         self._subscriptions: dict[str, Any] = {}
+        self._alarm_trackers: dict[str, AlarmTracker] = {}
+        self._alarm_observers: dict[str, set[Callable]] = {}
+        self._alarm_watch_lock = asyncio.Lock()
+        self._alarm_write_lock = asyncio.Lock()
+        self._uncertain_alarm_actions: dict[str, int] = {}
         self.connect_result: Future | None = None
         self.connect_task: Task | None = None
         self._reconnect_task: Optional[Task] = None
@@ -187,6 +200,15 @@ class RussoundRIOClient:
                     if controller:
                         self.controllers[controller_id] = controller
 
+            # WATCH sends an initial snapshot, which the invalidated tracker
+            # identifies as recovery rather than a new alarm activation.
+            for zone in tuple(self._alarm_observers):
+                try:
+                    await require_zone_alarm_support(self)
+                    await self.request(f"WATCH {zone} ON")
+                except (RussoundError, asyncio.TimeoutError):
+                    _LOGGER.warning("Unable to restore alarm watch for %s", zone)
+
             self._do_state_update = True
             self._attempt_reconnection = True
             if not res.done():
@@ -198,6 +220,7 @@ class RussoundRIOClient:
                 res.set_exception(ex)
             _LOGGER.error(ex, exc_info=True)
         finally:
+            self._invalidate_alarm_trackers()
             for task in handler_tasks:
                 if not task.done():
                     task.cancel()
@@ -295,12 +318,156 @@ class RussoundRIOClient:
         if tag == "E":
             _LOGGER.debug("Device responded with error: %s", payload)
             return RussoundMessage(tag, None, None, payload)
-        m = RESPONSE_REGEX.match(payload.strip())
-        if not m:
+        payload = payload.strip()
+        match = RESPONSE_REGEX.match(payload)
+        if not match:
             return RussoundMessage(tag, None, None, None)
-        value = m.group(3)
+        value = match.group(3)
+        if (match.group(1) and match.group(1).endswith(".alarm")
+            and match.group(2) in {"status", "option", "config"}
+            and value == "{" and payload.endswith('"')):
+            value = payload[match.start(3):-1]
         value = None if not value or value == "------" else value
-        return RussoundMessage(tag, m.group(1) or None, m.group(2), value)
+        return RussoundMessage(tag, match.group(1) or None, match.group(2), value)
+
+    async def get_zone_alarms(self, zone_device_str: str) -> AlarmSnapshot:
+        """Read the controller's current alarms for a zone."""
+        return await read_zone_alarms(self, zone_device_str)
+
+    async def update_zone_alarm(
+        self,
+        zone: str,
+        alarm_id: int,
+        *,
+        minute: int | None = None,
+        weekdays: tuple[str, ...] | None = None,
+        once: bool | None = None,
+        enabled: bool | None = None,
+    ) -> AlarmSnapshot:
+        """Update an existing alarm and return verified controller readback."""
+        return await update_existing_alarm(
+            self,
+            zone,
+            alarm_id,
+            self._alarm_write_lock,
+            uncertain=self._uncertain_alarm_actions,
+            minute=minute,
+            weekdays=weekdays,
+            once=once,
+            enabled=enabled,
+        )
+
+    async def snooze_zone_alarm(self, zone: str, alarm_id: int) -> AlarmSnapshot:
+        """Snooze the uniquely ringing alarm and confirm its state."""
+        return await act_on_ringing_alarm(
+            self,
+            zone,
+            alarm_id,
+            "snooze",
+            self._alarm_write_lock,
+            self._uncertain_alarm_actions,
+        )
+
+    async def dismiss_zone_alarm(self, zone: str, alarm_id: int) -> AlarmSnapshot:
+        """Dismiss the uniquely ringing alarm and confirm its state."""
+        return await act_on_ringing_alarm(
+            self,
+            zone,
+            alarm_id,
+            "dismiss",
+            self._alarm_write_lock,
+            self._uncertain_alarm_actions,
+        )
+
+    async def watch_zone_alarms(
+        self,
+        zone: str,
+        callback: Callable[[AlarmSnapshot | None, tuple[AlarmTransition, ...]], None],
+    ) -> Callable[[], None]:
+        """Observe zone alarm snapshots; callback receives None when unavailable.
+
+        Callbacks must be synchronous and non-blocking. The returned function
+        removes this observer without turning off the shared zone watch.
+        """
+        async with self._alarm_watch_lock:
+            tracker = self._alarm_trackers.get(zone)
+            if tracker is None:
+                tracker = AlarmTracker(zone)
+            if not self.is_connected():
+                raise RussoundError("Connect before watching zone alarms")
+            first = zone not in self._alarm_observers
+            if first:
+                await require_zone_alarm_support(self)
+            self._alarm_trackers[zone] = tracker
+            self._alarm_observers.setdefault(zone, set()).add(callback)
+            if first:
+                try:
+                    await self.request(f"WATCH {zone} ON")
+                except BaseException:
+                    self._alarm_observers.pop(zone, None)
+                    self._alarm_trackers.pop(zone, None)
+                    raise
+            elif tracker.snapshot is not None:
+                self._loop.call_soon(
+                    self._call_alarm_observer, callback, tracker.snapshot, ()
+                )
+
+        def unsubscribe() -> None:
+            observers = self._alarm_observers.get(zone)
+            if observers is not None:
+                observers.discard(callback)
+                if not observers:
+                    self._alarm_observers.pop(zone, None)
+                    self._alarm_trackers.pop(zone, None)
+
+        return unsubscribe
+
+    @staticmethod
+    def _call_alarm_observer(
+        callback: Callable,
+        snapshot: AlarmSnapshot | None,
+        changes: tuple[AlarmTransition, ...],
+    ) -> None:
+        try:
+            callback(snapshot, changes)
+        except Exception:
+            _LOGGER.exception("Alarm observer failed")
+
+    def _notify_alarm_observers(
+        self,
+        zone: str,
+        snapshot: AlarmSnapshot | None,
+        changes: tuple[AlarmTransition, ...],
+    ) -> None:
+        for callback in tuple(self._alarm_observers.get(zone, ())):
+            self._loop.call_soon(self._call_alarm_observer, callback, snapshot, changes)
+
+    def _invalidate_alarm_trackers(self) -> None:
+        for zone, tracker in self._alarm_trackers.items():
+            tracker.invalidate()
+            self._notify_alarm_observers(zone, None, ())
+
+    def _handle_alarm_notification(self, branch: str, value: str | None) -> None:
+        zone = branch.removesuffix(".alarm")
+        tracker = self._alarm_trackers.get(zone)
+        if tracker is None:
+            return
+        previous = tracker.snapshot
+        try:
+            changes = tracker.update(value) if value is not None else None
+            if changes is None:
+                raise RussoundError("Empty alarm status")
+        except RussoundError:
+            tracker.invalidate()
+            self._notify_alarm_observers(zone, None, ())
+            return
+        if (
+            changes
+            or previous is None
+            or previous.raw_json != tracker.snapshot.raw_json
+        ):
+            self._notify_alarm_observers(zone, tracker.snapshot, changes)
+
 
     async def consumer_handler(self, handler: RussoundConnectionHandler):
         """Callback consumer handler."""
@@ -319,6 +486,8 @@ class RussoundRIOClient:
                             future.set_exception(CommandError)
                     if msg.branch and msg.leaf and msg.type == "N":
                         map_rio_to_dict(self.state, msg.branch, msg.leaf, msg.value)
+                        if msg.branch.endswith(".alarm") and msg.leaf == "status":
+                            self._handle_alarm_notification(msg.branch, msg.value)
                         subscription = self._subscriptions.get(msg.branch)
                         if subscription:
                             await subscription()
@@ -512,6 +681,37 @@ class ZoneControlSurface(Zone):
         args = " ".join(str(x) for x in args)
         cmd = f"EVENT {self.device_str}!{event_name} {args}"
         return await self.client.request(cmd)
+
+    async def get_alarms(self) -> AlarmSnapshot:
+        """Read the current alarm snapshot for this zone."""
+        return await self.client.get_zone_alarms(self.device_str)
+
+    async def update_alarm(
+        self,
+        alarm_id: int,
+        *,
+        minute: int | None = None,
+        weekdays: tuple[str, ...] | None = None,
+        once: bool | None = None,
+        enabled: bool | None = None,
+    ) -> AlarmSnapshot:
+        """Update this zone's existing alarm and verify its readback."""
+        return await self.client.update_zone_alarm(
+            self.device_str,
+            alarm_id,
+            minute=minute,
+            weekdays=weekdays,
+            once=once,
+            enabled=enabled,
+        )
+
+    async def snooze_alarm(self, alarm_id: int) -> AlarmSnapshot:
+        """Snooze this zone's uniquely ringing alarm."""
+        return await self.client.snooze_zone_alarm(self.device_str, alarm_id)
+
+    async def dismiss_alarm(self, alarm_id: int) -> AlarmSnapshot:
+        """Dismiss this zone's uniquely ringing alarm."""
+        return await self.client.dismiss_zone_alarm(self.device_str, alarm_id)
 
     def fetch_current_source(self) -> Source:
         """Return the current source as a source object."""
