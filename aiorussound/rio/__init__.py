@@ -1,4 +1,6 @@
 from .client import Controller, RussoundRIOClient
+from .alarm_lifecycle import NewAlarm
+from .alarm_options import AlarmOption, AlarmOptions
 from .alarm import (
     AlarmSchedule,
     AlarmSnapshot,
@@ -26,6 +28,9 @@ __all__ = [
     "AlarmState",
     "AlarmTracker",
     "AlarmTransition",
+    "NewAlarm",
+    "AlarmOption",
+    "AlarmOptions",
     "Controller",
     "MediaManagementMenuItem",
     "MediaManagementMenuPage",
