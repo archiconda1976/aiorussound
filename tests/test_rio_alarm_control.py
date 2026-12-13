@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from aiorussound.exceptions import CommandError, UnsupportedFeatureError
+from aiorussound.exceptions import CommandError, RussoundError, UnsupportedFeatureError
 from aiorussound.rio.alarm_control import (
     AlarmActionUnconfirmed,
     AlarmActionUnavailable,
@@ -60,6 +60,24 @@ class Controller:
     async def get_variable(self, device: str, key: str) -> str:
         if key == "Support.alarm":
             return "TRUE"
+        if key == "alarm.option":
+            return json.dumps(
+                {
+                    "alarmOptions": {
+                        "version": "1.0",
+                        "options": {
+                            "sources": [
+                                {"id": 4, "name": "Streamer", "chimeSupport": True}
+                            ],
+                            "favorites": [
+                                {"id": 15, "name": "Existing"},
+                                {"id": 2, "name": "New"},
+                            ],
+                            "chimes": [{"id": 1, "name": "Chime"}],
+                        },
+                    }
+                }
+            )
         assert (device, key) == ("C[2].Z[4]", "alarm.status")
         self.reads += 1
         if self.external_change and self.reads == 2:
@@ -91,6 +109,36 @@ async def test_edit_preserves_unrelated_fields_and_reads_back() -> None:
     for key in ("enable", "volume", "snoozeTime", "favoriteId", "duration", "repeat"):
         assert controller.alarm[key] == RECORD[key]
     assert controller.reads == 3 and len(controller.commands) == 1
+
+
+@pytest.mark.asyncio
+async def test_edit_name_sound_and_volume_preserves_omitted_fields() -> None:
+    controller = Controller()
+    result = await update_existing_alarm(
+        controller,
+        "C[2].Z[4]",
+        1,
+        asyncio.Lock(),
+        name="Updated",
+        favorite_id=2,
+        volume=11,
+        snooze_minutes=5,
+    )
+    assert result.alarms[0].name == "Updated"
+    assert controller.alarm["favoriteId"] == 2 and controller.alarm["volume"] == 11
+    assert controller.alarm["snoozeTime"] == 5
+    assert controller.alarm["enable"] == RECORD["enable"]
+    assert controller.alarm["days"] == RECORD["days"]
+
+
+@pytest.mark.asyncio
+async def test_edit_rejects_unadvertised_favorite() -> None:
+    controller = Controller()
+    with pytest.raises(RussoundError, match="favorite is not available"):
+        await update_existing_alarm(
+            controller, "C[2].Z[4]", 1, asyncio.Lock(), favorite_id=3
+        )
+    assert not controller.commands
 
 
 @pytest.mark.asyncio

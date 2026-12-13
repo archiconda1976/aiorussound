@@ -38,6 +38,8 @@ from aiorussound.rio.alarm import (
     require_zone_alarm_support,
 )
 from aiorussound.rio.alarm_control import act_on_ringing_alarm, update_existing_alarm
+from aiorussound.rio.alarm_lifecycle import NewAlarm, create_alarm, delete_alarm
+from aiorussound.rio.alarm_options import AlarmOptions, read_alarm_options
 from aiorussound.rio.models import (
     RussoundMessage,
     CallbackType,
@@ -334,6 +336,22 @@ class RussoundRIOClient:
         """Read the controller's current alarms for a zone."""
         return await read_zone_alarms(self, zone_device_str)
 
+    async def get_zone_alarm_options(self, zone_device_str: str) -> AlarmOptions:
+        """Read the sound options advertised for a zone."""
+        return await read_alarm_options(self, zone_device_str)
+
+    async def create_zone_alarm(self, zone: str, alarm: NewAlarm) -> AlarmSnapshot:
+        """Create a zone alarm after checking the target ID is free."""
+        return await create_alarm(
+            self, zone, alarm, self._alarm_write_lock, self._uncertain_alarm_actions
+        )
+
+    async def delete_zone_alarm(self, zone: str, alarm_id: int) -> AlarmSnapshot:
+        """Delete one inactive zone alarm and verify readback."""
+        return await delete_alarm(
+            self, zone, alarm_id, self._alarm_write_lock, self._uncertain_alarm_actions
+        )
+
     async def update_zone_alarm(
         self,
         zone: str,
@@ -343,6 +361,17 @@ class RussoundRIOClient:
         weekdays: tuple[str, ...] | None = None,
         once: bool | None = None,
         enabled: bool | None = None,
+        name: str | None = None,
+        sound_type: str | None = None,
+        source_id: int | None = None,
+        favorite_id: int | None = None,
+        chime_id: int | None = None,
+        volume: int | None = None,
+        ramp_volume: bool | None = None,
+        duration: int | None = None,
+        snooze_minutes: int | None = None,
+        shuffle: bool | None = None,
+        repeat: bool | None = None,
     ) -> AlarmSnapshot:
         """Update an existing alarm and return verified controller readback."""
         return await update_existing_alarm(
@@ -355,6 +384,17 @@ class RussoundRIOClient:
             weekdays=weekdays,
             once=once,
             enabled=enabled,
+            name=name,
+            sound_type=sound_type,
+            source_id=source_id,
+            favorite_id=favorite_id,
+            chime_id=chime_id,
+            volume=volume,
+            ramp_volume=ramp_volume,
+            duration=duration,
+            snooze_minutes=snooze_minutes,
+            shuffle=shuffle,
+            repeat=repeat,
         )
 
     async def snooze_zone_alarm(self, zone: str, alarm_id: int) -> AlarmSnapshot:
@@ -686,6 +726,18 @@ class ZoneControlSurface(Zone):
         """Read the current alarm snapshot for this zone."""
         return await self.client.get_zone_alarms(self.device_str)
 
+    async def get_alarm_options(self) -> AlarmOptions:
+        """Read this zone's available alarm sound options."""
+        return await self.client.get_zone_alarm_options(self.device_str)
+
+    async def create_alarm(self, alarm: NewAlarm) -> AlarmSnapshot:
+        """Create a new alarm in this zone."""
+        return await self.client.create_zone_alarm(self.device_str, alarm)
+
+    async def delete_alarm(self, alarm_id: int) -> AlarmSnapshot:
+        """Delete an inactive alarm in this zone."""
+        return await self.client.delete_zone_alarm(self.device_str, alarm_id)
+
     async def update_alarm(
         self,
         alarm_id: int,
@@ -694,6 +746,17 @@ class ZoneControlSurface(Zone):
         weekdays: tuple[str, ...] | None = None,
         once: bool | None = None,
         enabled: bool | None = None,
+        name: str | None = None,
+        sound_type: str | None = None,
+        source_id: int | None = None,
+        favorite_id: int | None = None,
+        chime_id: int | None = None,
+        volume: int | None = None,
+        ramp_volume: bool | None = None,
+        duration: int | None = None,
+        snooze_minutes: int | None = None,
+        shuffle: bool | None = None,
+        repeat: bool | None = None,
     ) -> AlarmSnapshot:
         """Update this zone's existing alarm and verify its readback."""
         return await self.client.update_zone_alarm(
@@ -703,6 +766,17 @@ class ZoneControlSurface(Zone):
             weekdays=weekdays,
             once=once,
             enabled=enabled,
+            name=name,
+            sound_type=sound_type,
+            source_id=source_id,
+            favorite_id=favorite_id,
+            chime_id=chime_id,
+            volume=volume,
+            ramp_volume=ramp_volume,
+            duration=duration,
+            snooze_minutes=snooze_minutes,
+            shuffle=shuffle,
+            repeat=repeat,
         )
 
     async def snooze_alarm(self, alarm_id: int) -> AlarmSnapshot:

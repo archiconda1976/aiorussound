@@ -14,6 +14,7 @@ from aiorussound.rio.alarm import (
     AlarmState,
     read_zone_alarms,
 )
+from aiorussound.rio.alarm_options import read_alarm_options, validate_alarm_sound
 
 _DAYS = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
 _FIELDS = frozenset(
@@ -171,6 +172,17 @@ async def update_existing_alarm(
     weekdays: tuple[str, ...] | None = None,
     once: bool | None = None,
     enabled: bool | None = None,
+    name: str | None = None,
+    sound_type: str | None = None,
+    source_id: int | None = None,
+    favorite_id: int | None = None,
+    chime_id: int | None = None,
+    volume: int | None = None,
+    ramp_volume: bool | None = None,
+    duration: int | None = None,
+    snooze_minutes: int | None = None,
+    shuffle: bool | None = None,
+    repeat: bool | None = None,
 ) -> AlarmSnapshot:
     """Safely update supplied fields and confirm all configuration by readback.
 
@@ -183,6 +195,29 @@ async def update_existing_alarm(
         raise ValueError("minute must be an integer between 0 and 1439")
     if enabled is not None and type(enabled) is not bool:
         raise ValueError("enabled must be a boolean")
+    if name is not None and (
+        not isinstance(name, str) or not name.strip() or "\r" in name or "\n" in name
+    ):
+        raise ValueError("name must be a nonempty single-line string")
+    if sound_type is not None and sound_type not in ("CHIME", "FAVORITE"):
+        raise ValueError("sound_type must be CHIME or FAVORITE")
+    for value, label, low, high in (
+        (source_id, "source_id", 1, 8),
+        (favorite_id, "favorite_id", 1, 32),
+        (chime_id, "chime_id", 1, 12),
+        (volume, "volume", 0, 50),
+        (duration, "duration", 0, 86400),
+        (snooze_minutes, "snooze_minutes", 0, 30),
+    ):
+        if value is not None and (type(value) is not int or not low <= value <= high):
+            raise ValueError(f"{label} must be an integer between {low} and {high}")
+    for value, label in (
+        (ramp_volume, "ramp_volume"),
+        (shuffle, "shuffle"),
+        (repeat, "repeat"),
+    ):
+        if value is not None and type(value) is not bool:
+            raise ValueError(f"{label} must be a boolean")
     if once is not None and type(once) is not bool:
         raise ValueError("once must be a boolean")
     if once is True:
@@ -202,7 +237,22 @@ async def update_existing_alarm(
             )
     elif once is not None:
         raise ValueError("weekdays are required when changing recurrence")
-    if minute is None and weekdays is None and enabled is None:
+    changes = {
+        "minute": minute,
+        "enable": enabled,
+        "name": name,
+        "type": sound_type,
+        "sourceId": source_id,
+        "favoriteId": favorite_id,
+        "chimeId": chime_id,
+        "volume": volume,
+        "rampVolume": ramp_volume,
+        "duration": duration,
+        "snoozeTime": snooze_minutes,
+        "shuffle": shuffle,
+        "repeat": repeat,
+    }
+    if weekdays is None and all(value is None for value in changes.values()):
         raise ValueError("provide at least one change")
 
     async with lock:
@@ -217,18 +267,22 @@ async def update_existing_alarm(
                 )
             uncertain.pop(zone)
         first = _configuration(snapshot, alarm_id)
+        desired = dict(first)
+        desired.update(
+            {key: value for key, value in changes.items() if value is not None}
+        )
+        if weekdays is not None:
+            desired["days"] = {day: day in weekdays for day in _DAYS} | {"once": once}
+        if any(
+            changes[key] is not None
+            for key in ("type", "sourceId", "favoriteId", "chimeId")
+        ):
+            validate_alarm_sound(await read_alarm_options(client, zone), desired)
         current = _configuration(await read_zone_alarms(client, zone), alarm_id)
         if first != current:
             raise AlarmUpdateConflict(
                 "Alarm configuration changed during update; retry after reviewing"
             )
-        desired = dict(current)
-        if minute is not None:
-            desired["minute"] = minute
-        if enabled is not None:
-            desired["enable"] = enabled
-        if weekdays is not None:
-            desired["days"] = {day: day in weekdays for day in _DAYS} | {"once": once}
         if desired == current:
             return await read_zone_alarms(client, zone)
         data = json.dumps(desired, separators=(",", ":"), ensure_ascii=True)
