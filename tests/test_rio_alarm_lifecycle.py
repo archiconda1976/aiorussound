@@ -154,14 +154,22 @@ async def test_unconfirmed_create_is_not_replayed() -> None:
 @pytest.mark.asyncio
 async def test_unconfirmed_delete_is_not_replayed() -> None:
     client = FakeController()
-    client.zones = {"C[2].Z[6]": {15: sample().configuration() | {"status": "DISABLED"}}}
+    client.zones = {
+        "C[2].Z[6]": {15: sample().configuration() | {"status": "DISABLED"}}
+    }
     client.ignore_write = True
     with pytest.raises(AlarmUpdateUnconfirmed):
         await delete_alarm(client, "C[2].Z[6]", 15, asyncio.Lock())
     assert len(client.commands) == 1
 
 
-@pytest.mark.parametrize("value", ["[]", '{"alarmOptions": {"version": "1.0", "options": {"sources": [null], "favorites": [], "chimes": []}}}'])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "[]",
+        '{"alarmOptions": {"version": "1.0", "options": {"sources": [null], "favorites": [], "chimes": []}}}',
+    ],
+)
 @pytest.mark.asyncio
 async def test_malformed_options_fail_before_write(value: str) -> None:
     client = FakeController()

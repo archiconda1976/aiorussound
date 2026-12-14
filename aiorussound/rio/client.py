@@ -325,10 +325,14 @@ class RussoundRIOClient:
         if not match:
             return RussoundMessage(tag, None, None, None)
         value = match.group(3)
-        if (match.group(1) and match.group(1).endswith(".alarm")
+        if (
+            match.group(1)
+            and match.group(1).endswith(".alarm")
             and match.group(2) in {"status", "option", "config"}
-            and value == "{" and payload.endswith('"')):
-            value = payload[match.start(3):-1]
+            and value == "{"
+            and payload.endswith('"')
+        ):
+            value = payload[match.start(3) : -1]
         value = None if not value or value == "------" else value
         return RussoundMessage(tag, match.group(1) or None, match.group(2), value)
 
@@ -507,7 +511,6 @@ class RussoundRIOClient:
             or previous.raw_json != tracker.snapshot.raw_json
         ):
             self._notify_alarm_observers(zone, tracker.snapshot, changes)
-
 
     async def consumer_handler(self, handler: RussoundConnectionHandler):
         """Callback consumer handler."""
