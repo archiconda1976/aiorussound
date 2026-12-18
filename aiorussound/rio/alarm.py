@@ -36,6 +36,9 @@ class AlarmSchedule:
     minute: int
     once: bool
     weekdays: tuple[str, ...]
+    sound_type: str | None = None
+    configured_source_id: int | None = None
+    favorite_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +146,9 @@ def parse_alarm_status(zone: str, value: str) -> AlarmSnapshot:
             ):
                 raise ValueError("Invalid alarm fields")
             seen.add(alarm_id)
+            source_id = item.get("sourceId")
+            favorite_id = item.get("favoriteId")
+            sound_type = item.get("type")
             alarms.append(
                 AlarmSchedule(
                     zone,
@@ -153,6 +159,13 @@ def parse_alarm_status(zone: str, value: str) -> AlarmSnapshot:
                     minute,
                     days["once"],
                     tuple(day for day in _DAYS if days[day]),
+                    sound_type if isinstance(sound_type, str) else None,
+                    source_id if type(source_id) is int and source_id > 0 else None,
+                    favorite_id
+                    if sound_type == "FAVORITE"
+                    and type(favorite_id) is int
+                    and favorite_id > 0
+                    else None,
                 )
             )
         return AlarmSnapshot(zone, version, tuple(alarms), value)

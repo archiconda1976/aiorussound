@@ -41,6 +41,29 @@ def payload(record: dict) -> str:
     return json.dumps({"zoneAlarms": {"version": "1.0", "alarms": [record]}})
 
 
+def test_favorite_watch_keeps_configured_source_separate_from_selected_source() -> None:
+    record = {
+        **RECORD,
+        "status": "ON",
+        "type": "FAVORITE",
+        "sourceId": 1,
+        "favoriteId": 15,
+    }
+    line = f'N C[2].Z[4].alarm.status="{payload(record)}"\r\n'.encode()
+    message = RussoundRIOClient.process_response(line)
+    tracker = AlarmTracker("C[2].Z[4]")
+    tracker.update(message.value)
+    alarm = tracker.snapshot.alarms[0]
+    assert (alarm.sound_type, alarm.configured_source_id, alarm.favorite_id) == (
+        "FAVORITE",
+        1,
+        15,
+    )
+    tracker.update(payload({**record, "type": "CHIME", "sourceId": False}))
+    chime = tracker.snapshot.alarms[0]
+    assert chime.favorite_id is None and chime.configured_source_id is None
+
+
 class Client:
     def __init__(self, support: str = "TRUE") -> None:
         self.support = support
@@ -211,7 +234,9 @@ async def test_slow_watch_does_not_block_other_zones_or_replace_live_state() -> 
         return '{"zoneAlarms":{"version":"1.0","alarms":[]}}'
 
     client.request = request
-    pending = asyncio.create_task(client.watch_zone_alarms("C[2].Z[4]", lambda *_: None))
+    pending = asyncio.create_task(
+        client.watch_zone_alarms("C[2].Z[4]", lambda *_: None)
+    )
     await asyncio.wait_for(started.wait(), 1)
     await asyncio.wait_for(client.watch_zone_alarms("C[2].Z[5]", lambda *_: None), 1)
     client._handle_alarm_notification("C[2].Z[4].alarm", payload(RECORD))
