@@ -82,6 +82,8 @@ from aiorussound.util import (
 )
 
 _LOGGER = logging.getLogger(__package__)
+_RECONNECT_DELAY = 0.5
+_RECONNECT_SYNC_TIMEOUT = 120
 
 
 class RussoundRIOClient:
@@ -96,7 +98,7 @@ class RussoundRIOClient:
         self._subscriptions: dict[str, Any] = {}
         self._alarm_trackers: dict[str, AlarmTracker] = {}
         self._alarm_observers: dict[str, set[Callable]] = {}
-        self._alarm_watch_lock = asyncio.Lock()
+        self._alarm_watch_locks: dict[str, asyncio.Lock] = {}
         self._alarm_write_lock = asyncio.Lock()
         self._uncertain_alarm_actions: dict[str, int] = {}
         self.connect_result: Future | None = None
@@ -139,7 +141,13 @@ class RussoundRIOClient:
             callbacks.add(callback(self, callback_type))
 
         if callbacks:
-            await asyncio.gather(*callbacks)
+            results = await asyncio.gather(*callbacks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    _LOGGER.error(
+                        "Russound state callback failed",
+                        exc_info=(type(result), result, result.__traceback__),
+                    )
 
     async def request(self, cmd: str):
         _LOGGER.debug("Sending command '%s' to Russound client", cmd)
@@ -154,7 +162,7 @@ class RussoundRIOClient:
 
     async def connect(self) -> None:
         """Connect to the controller and start processing responses."""
-        if not self.is_connected():
+        if self._reconnect_task is None or self._reconnect_task.done():
             self.connect_result = self._loop.create_future()
             self._reconnect_task = asyncio.create_task(
                 self._reconnect_handler(self.connect_result)
@@ -163,20 +171,22 @@ class RussoundRIOClient:
 
     async def disconnect(self) -> None:
         """Disconnect from the Russound controller."""
-        if self.is_connected():
-            self._attempt_reconnection = False
-            self.connect_task.cancel()
+        self._attempt_reconnection = False
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
             try:
-                await self.connect_task
+                await self._reconnect_task
             except asyncio.CancelledError:
                 pass
+        if self.connect_result is not None and not self.connect_result.done():
+            self.connect_result.cancel()
 
     def is_connected(self) -> bool:
         """Return True if device is connected."""
         return self.connect_task is not None and not self.connect_task.done()
 
     async def _reconnect_handler(self, res):
-        reconnect_delay = 0.5
+        reconnect_delay = _RECONNECT_DELAY
         while True:
             try:
                 self.connect_task = asyncio.create_task(self._connect_handler(res))
@@ -205,15 +215,17 @@ class RussoundRIOClient:
             handler_tasks.add(
                 asyncio.create_task(self.consumer_handler(self.connection_handler))
             )
-            self.rio_version = await self.request("VERSION")
+            async with asyncio.timeout(TIMEOUT):
+                self.rio_version = await self.request("VERSION")
             if not is_fw_version_higher(self.rio_version, MINIMUM_API_SUPPORT):
                 raise UnsupportedFeatureError(
                     f"Russound RIO API v{self.rio_version} is not supported. The minimum "
                     f"supported version is v{MINIMUM_API_SUPPORT}"
                 )
-            _LOGGER.info("Connected (Russound RIO v%s})", self.rio_version)
+            _LOGGER.info("Connected (Russound RIO v%s)", self.rio_version)
             # Fetch parent controller
-            parent_controller = await self._load_controller(1)
+            async with asyncio.timeout(TIMEOUT):
+                parent_controller = await self._load_controller(1)
             if not parent_controller:
                 raise RussoundError("No primary controller found.")
 
@@ -222,21 +234,28 @@ class RussoundRIOClient:
             # Only search for daisy-chained controllers if the parent supports RNET
             if is_rnet_capable(parent_controller.controller_type):
                 for controller_id in range(2, MAX_RNET_CONTROLLERS + 1):
-                    controller = await self._load_controller(controller_id)
+                    async with asyncio.timeout(TIMEOUT):
+                        controller = await self._load_controller(controller_id)
                     if controller:
                         self.controllers[controller_id] = controller
 
-            # WATCH sends an initial snapshot, which the invalidated tracker
-            # identifies as recovery rather than a new alarm activation.
+            reconnecting = self._attempt_reconnection
+            if reconnecting:
+                async with asyncio.timeout(_RECONNECT_SYNC_TIMEOUT):
+                    await self.load_zone_source_metadata()
+
             for zone in tuple(self._alarm_observers):
                 try:
-                    await require_zone_alarm_support(self)
-                    await self.request(f"WATCH {zone} ON")
-                except (RussoundError, asyncio.TimeoutError):
+                    async with asyncio.timeout(TIMEOUT):
+                        await require_zone_alarm_support(self)
+                        await self._start_alarm_watch(zone)
+                except RussoundError:
                     _LOGGER.warning("Unable to restore alarm watch for %s", zone)
 
             self._do_state_update = True
             self._attempt_reconnection = True
+            if reconnecting:
+                await self.do_state_update_callbacks(CallbackType.CONNECTION)
             if not res.done():
                 res.set_result(True)
             handler_tasks.add(asyncio.create_task(self._keep_alive()))
@@ -244,7 +263,10 @@ class RussoundRIOClient:
         except Exception as ex:
             if not res.done():
                 res.set_exception(ex)
-            _LOGGER.error(ex, exc_info=True)
+            if isinstance(ex, TimeoutError):
+                _LOGGER.warning("Timed out establishing Russound session")
+            else:
+                _LOGGER.error(ex, exc_info=True)
         finally:
             self._invalidate_alarm_trackers()
             for task in handler_tasks:
@@ -267,12 +289,17 @@ class RussoundRIOClient:
                         await asyncio.shield(closeout_task)
                     except asyncio.CancelledError:
                         pass
+            try:
+                async with asyncio.timeout(TIMEOUT):
+                    await self.connection_handler.close()
+            except (OSError, TimeoutError):
+                _LOGGER.debug("Unable to close Russound connection cleanly", exc_info=True)
 
     async def load_zone_source_metadata(self) -> None:
         """Fetches and subscribes to all the zone and source metadata"""
 
         self._do_state_update = False
-        subscribe_state_updates = {self.subscribe(self._async_handle_system, "System")}
+        subscriptions = {"System": self._async_handle_system}
 
         # Load source structure
         for source_id in range(1, MAX_SOURCE):
@@ -280,9 +307,7 @@ class RussoundRIOClient:
                 device_str = source_device_str(source_id)
                 name = await self.get_variable(device_str, "name")
                 if name:
-                    subscribe_state_updates.add(
-                        self.subscribe(self._async_handle_source, device_str)
-                    )
+                    subscriptions[device_str] = self._async_handle_source
             except CommandError:
                 break
 
@@ -292,16 +317,21 @@ class RussoundRIOClient:
                     device_str = zone_device_str(controller_id, zone_id)
                     name = await self.get_variable(device_str, "name")
                     if name:
-                        subscribe_state_updates.add(
-                            self.subscribe(self._async_handle_zone, device_str)
-                        )
+                        subscriptions[device_str] = self._async_handle_zone
                 except CommandError:
                     break
 
-        subscribe_tasks = set()
-        for state_update in subscribe_state_updates:
-            subscribe_tasks.add(asyncio.create_task(state_update))
-        await asyncio.wait(subscribe_tasks)
+        subscribe_tasks = [
+            asyncio.create_task(self.subscribe(callback, branch))
+            for branch, callback in subscriptions.items()
+        ]
+        try:
+            await asyncio.gather(*subscribe_tasks)
+        finally:
+            for task in subscribe_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*subscribe_tasks, return_exceptions=True)
 
         if is_feature_supported(
             self.rio_version, FeatureFlag.SUPPORT_ZONE_SOURCE_EXCLUSION
@@ -510,6 +540,16 @@ class RussoundRIOClient:
             self._uncertain_alarm_actions,
         )
 
+    async def _start_alarm_watch(self, zone: str) -> None:
+        """An already watched zone may not send a second initial notification."""
+        await self.request(f"WATCH {zone} ON")
+        tracker = self._alarm_trackers.get(zone)
+        if tracker is not None and tracker.snapshot is None:
+            value = await self.get_variable(zone, "alarm.status")
+            # A live notification during the read takes precedence.
+            if self._alarm_trackers.get(zone) is tracker and tracker.snapshot is None:
+                self._handle_alarm_notification(f"{zone}.alarm", value)
+
     async def watch_zone_alarms(
         self,
         zone: str,
@@ -520,7 +560,7 @@ class RussoundRIOClient:
         Callbacks must be synchronous and non-blocking. The returned function
         removes this observer without turning off the shared zone watch.
         """
-        async with self._alarm_watch_lock:
+        async with self._alarm_watch_locks.setdefault(zone, asyncio.Lock()):
             tracker = self._alarm_trackers.get(zone)
             if tracker is None:
                 tracker = AlarmTracker(zone)
@@ -533,7 +573,7 @@ class RussoundRIOClient:
             self._alarm_observers.setdefault(zone, set()).add(callback)
             if first:
                 try:
-                    await self.request(f"WATCH {zone} ON")
+                    await self._start_alarm_watch(zone)
                 except BaseException:
                     self._alarm_observers.pop(zone, None)
                     self._alarm_trackers.pop(zone, None)

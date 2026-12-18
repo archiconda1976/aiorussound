@@ -152,7 +152,10 @@ async def test_watch_dispatches_alarm_and_recovers_without_duplicate_activation(
     client.is_connected = lambda: True
     client.rio_version = "01.16.03"
     client.request = AsyncMock(
-        side_effect=lambda cmd: "TRUE" if cmd == "GET System.Support.alarm" else ""
+        side_effect=lambda cmd: {
+            "GET System.Support.alarm": "TRUE",
+            "GET C[2].Z[4].alarm.status": '{"zoneAlarms":{"version":"1.0","alarms":[]}}',
+        }.get(cmd, "")
     )
     events: list = []
     other: list = []
@@ -165,7 +168,12 @@ async def test_watch_dispatches_alarm_and_recovers_without_duplicate_activation(
     assert [call.args[0] for call in client.request.await_args_list] == [
         "GET System.Support.alarm",
         "WATCH C[2].Z[4] ON",
+        "GET C[2].Z[4].alarm.status",
     ]
+    await asyncio.sleep(0)
+    assert events == other and events[0][0].alarms == ()
+    events.clear()
+    other.clear()
     reader_task = asyncio.create_task(client.consumer_handler(connection))
     value = payload({**RECORD, "status": "ON"})
     line = f'N C[2].Z[4].alarm.status="{value}"\r\n'.encode()
@@ -184,6 +192,32 @@ async def test_watch_dispatches_alarm_and_recovers_without_duplicate_activation(
     assert not client._alarm_trackers
     connection.reader.feed_eof()
     await reader_task
+
+
+@pytest.mark.asyncio
+async def test_slow_watch_does_not_block_other_zones_or_replace_live_state() -> None:
+    client = RussoundRIOClient(RussoundConnectionHandler())
+    client.is_connected = lambda: True
+    client.rio_version = "01.16.03"
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def request(cmd):
+        if cmd == "GET System.Support.alarm":
+            return "TRUE"
+        if cmd == "GET C[2].Z[4].alarm.status":
+            started.set()
+            await release.wait()
+        return '{"zoneAlarms":{"version":"1.0","alarms":[]}}'
+
+    client.request = request
+    pending = asyncio.create_task(client.watch_zone_alarms("C[2].Z[4]", lambda *_: None))
+    await asyncio.wait_for(started.wait(), 1)
+    await asyncio.wait_for(client.watch_zone_alarms("C[2].Z[5]", lambda *_: None), 1)
+    client._handle_alarm_notification("C[2].Z[4].alarm", payload(RECORD))
+    release.set()
+    await pending
+    assert client._alarm_trackers["C[2].Z[4]"].snapshot.raw_json == payload(RECORD)
 
 
 @pytest.mark.asyncio
